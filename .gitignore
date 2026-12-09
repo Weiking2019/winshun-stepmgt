@@ -1,0 +1,20 @@
+# 开发用的脚本、替身库、离线测试材料 —— 不进仓库
+dev/
+
+# Python 自己重建的东西
+__pycache__/
+*.pyc
+*.pyo
+
+# build_exe.py 的产物
+bin/
+
+# 编辑器 / 系统垃圾
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+~$*
+
+# 解压看包内容时留下的
+unpacked-*/

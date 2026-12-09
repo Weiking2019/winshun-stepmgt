@@ -1,0 +1,51 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LingCore/WinShun-plugins/main/schema/plugin.schema.json",
+  "manifest": 1,
+  "id": "wei.stepmgt",
+  "name": {
+    "zh": "截图步骤管理",
+    "en": "Shot Manager"
+  },
+  "version": "0.4.1",
+  "description": {
+    "zh": "管理一组截图，编排教程步骤，导出 Word/PDF",
+    "en": "Organize screenshots into step-by-step tutorials and export to Word/PDF"
+  },
+  "author": "20140975",
+  "minWinShun": "0.76.0",
+  "runtime": {
+    "mode": "resident",
+    "program": "python",
+    "script": "main.py",
+    "sandbox": "normal",
+    "start": "eager",
+    "idleExitSec": 0,
+    "memoryMB": 512
+  },
+  "permissions": [
+    "ui",
+    "files:read",
+    "files:write",
+    "clipboard:read",
+    "winshun:open",
+    "notifications"
+  ],
+  "commands": [
+    {
+      "id": "step",
+      "keyword": "step",
+      "title": {
+        "zh": "截图步骤管理",
+        "en": "Shot Manager"
+      },
+      "description": {
+        "zh": "打开截图步骤管理窗口",
+        "en": "Open the shot manager window"
+      },
+      "hint": {
+        "zh": "回车打开窗口",
+        "en": "Press Enter to open"
+      }
+    }
+  ]
+}
