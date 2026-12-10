@@ -45,11 +45,11 @@ ws plugin install <本仓库的文件夹路径>
 `plugin.json` 的 `version` 升到三段数字，提交后推同样版本号的标签：
 
 ```
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.4.2
+git push origin v0.4.2
 ```
 
-`.github/workflows/release.yml` 会检查、打包，把 `wei.stepmgt-0.4.1.wsplugin` 附到对应 Release 上。
+`.github/workflows/release.yml` 会检查、打包，把 `wei.stepmgt-0.4.2.wsplugin` 附到对应 Release 上。
 
 ## 许可证
 
