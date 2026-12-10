@@ -6,12 +6,12 @@
     "zh": "截图步骤管理",
     "en": "Shot Manager"
   },
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": {
     "zh": "管理一组截图，编排教程步骤，导出 Word/PDF",
     "en": "Organize screenshots into step-by-step tutorials and export to Word/PDF"
   },
-  "author": "20140975",
+  "author": "weiking2019",
   "license": "MIT",
   "minWinShun": "0.76.0",
   "runtime": {
