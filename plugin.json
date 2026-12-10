@@ -12,6 +12,7 @@
     "en": "Organize screenshots into step-by-step tutorials and export to Word/PDF"
   },
   "author": "20140975",
+  "license": "MIT",
   "minWinShun": "0.76.0",
   "runtime": {
     "mode": "resident",

@@ -1,0 +1,6 @@
+# 发布包由 Release 工作流打包，不进仓库
+dist/
+
+# Python 缓存
+__pycache__/
+*.pyc
