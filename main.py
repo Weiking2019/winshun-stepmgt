@@ -157,11 +157,7 @@ def _cache_dir():
 
 
 def _docs_dir():
-    """Projects of steps imported from the clipboard before that button was gone.
-
-    Kept so those steps still open their annotations; the plugin no longer
-    creates any.
-    """
+    """Where a step's project goes when no tutorial folder is open."""
     d = os.path.join(PLUGIN.data_dir, "docs") if PLUGIN.data_dir else ""
     if d and not os.path.isdir(d):
         try:
@@ -175,6 +171,36 @@ def _clip_root():
     return os.path.join(os.environ.get("LOCALAPPDATA", ""), "WinShun", "clipboard")
 
 
+def _plain_name(name):
+    """A file name we are willing to join under a folder.
+
+    `shots.json` travels with the tutorial folder: it gets copied, handed to
+    someone else, downloaded. Nothing in it is trusted, so `src`, `doc` and
+    `render` are only ever plain names — no directory, no drive, no `..`, no
+    leading dot. Anything else is dropped and the step is rebuilt instead.
+    """
+    if not isinstance(name, str):
+        return ""
+    name = name.strip()
+    if not name or name in (".", ".."):
+        return ""
+    if name != os.path.basename(name) or ":" in name or name.startswith("."):
+        return ""
+    return name
+
+
+def _src_path(shot):
+    """The step's original picture: its name, joined under the open folder.
+
+    Only the name is kept in `shots.json`, so a copy of the tutorial folder
+    points at *its own* pictures, and a delete can only ever reach files that
+    are right there.
+    """
+    name = _plain_name((shot or {}).get("src") or "")
+    folder = STATE.get("folder") or ""
+    return os.path.join(folder, name) if (folder and name) else ""
+
+
 def _annot_dir(shot=None):
     """Where a step's `.wsedit` belongs: a `data` folder beside the pictures.
 
@@ -184,21 +210,15 @@ def _annot_dir(shot=None):
     the clipboard *before that button was removed* have no folder of their own
     and stay in the plugin's `docs` folder — nothing new lands there.
     """
-    candidates = [(shot or {}).get("origin"), STATE.get("folder"),
-                  os.path.dirname((shot or {}).get("src") or "")]
-    for folder in candidates:
-        if not folder:
-            continue
-        if os.path.normcase(folder).startswith(os.path.normcase(_clip_root())):
-            continue  # Win顺's own store, not a folder the user picked
-        if os.path.isdir(folder):
-            return os.path.join(folder, "data")
+    folder = STATE.get("folder") or ""
+    if folder and os.path.isdir(folder):
+        return os.path.join(folder, "data")
     return _docs_dir()
 
 
 def _doc_path(shot):
     """The step's project file, or "" when it has none yet."""
-    name = (shot or {}).get("doc") or ""
+    name = _plain_name((shot or {}).get("doc") or "")
     if not name:
         return ""
     folder = _annot_dir(shot)
@@ -220,7 +240,7 @@ def _doc_name(shot):
 
 def _render_path(shot):
     """The rendered picture (base + annotations) this step shows and exports."""
-    name = (shot or {}).get("render") or ""
+    name = _plain_name((shot or {}).get("render") or "")
     if not name:
         return ""
     folder = _cache_dir()
@@ -310,6 +330,13 @@ def _render_name(shot):
 def _put_render(shot, src):
     """Cache the rendered picture for this step, dropping the one it replaces.
 
+    The file is always a real PNG. The editor hands back what it was given, so a
+    step imported from a `.jpg` comes back as a JPEG — writing those bytes to a
+    `.png` name leaves a JPEG with the wrong extension, and `pdf_writer` picks
+    its parser by extension: that picture would silently drop out of the PDF.
+    `wsedit.png_bytes_of` decodes it (GDI+) and encodes a PNG, and only when
+    that fails does the file get copied as it came.
+
     A new file name every time: the host's QML image cache keys on the URL, so
     writing over the old path would keep showing the old picture.
     """
@@ -319,9 +346,18 @@ def _put_render(shot, src):
     name = _render_name(shot)
     dst = os.path.join(folder, name)
     old = _render_path(shot)
-    if not os.path.isfile(dst) or os.path.getsize(dst) != os.path.getsize(src):
-        if not _copy_file(src, dst):
+    data = wsedit.png_bytes_of(src)
+    if data:
+        try:
+            with open(dst, "wb") as f:
+                f.write(data)
+        except Exception as e:
+            _debug("write render failed: %r" % e)
             return False
+    elif not _copy_file(src, dst):
+        _debug("render copied as it came: %s could not be decoded to PNG"
+               % os.path.basename(src or ""))
+        return False
     shot["render"] = name
     shot.pop("renderStale", None)  # a real render: every annotation is in it
     if old and os.path.normcase(old) != os.path.normcase(dst):
@@ -407,7 +443,7 @@ def _read_state(path, into):
 def _load():
     global STATE
     STATE = {"shots": [], "selected": 0, "folder": "", "folderInput": "",
-             "docTitle": "截图教程", "savedAt": 0.0, "autoSync": True}
+             "docTitle": "", "savedAt": 0.0}
     folder, folder_input = _remembered_location()
     STATE["folder"] = folder
     STATE["folderInput"] = folder_input or folder
@@ -416,6 +452,15 @@ def _load():
         _read_state(path, STATE)
     if not isinstance(STATE.get("shots"), list):
         STATE["shots"] = []
+    # Nothing in `shots.json` is trusted (it travels with the folder and can be
+    # copied or handed over): only plain names survive, so neither a delete nor
+    # a render can be pointed somewhere else by the file itself.
+    for s in STATE["shots"]:
+        if not isinstance(s, dict):
+            continue
+        s["src"] = _plain_name(s.get("src"))
+        s["doc"] = _plain_name(s.get("doc"))
+        s["render"] = _plain_name(s.get("render"))
     # A step lives as long as one of its files is there (see `_alive`); anything
     # else was deleted behind our back and only clutters the list.
     before = len(STATE["shots"])
@@ -519,17 +564,13 @@ def _switch_to(folder):
     else:
         _save()  # the list that is open now stays with the folder it came from
     STATE.update({"shots": [], "selected": 0, "folder": folder,
-                  "folderInput": folder, "docTitle": "截图教程", "savedAt": 0.0})
+                  "folderInput": folder, "docTitle": "", "savedAt": 0.0})
     path = _state_file()
     if path and os.path.isfile(path):
         _read_state(path, STATE)
     STATE["folder"] = folder
     STATE["folderInput"] = folder
-    STATE["docTitle"] = STATE.get("docTitle") or "截图教程"
-    # Editing in the editor is always synced back (0.3.3): the switch that used
-    # to be in the window is gone, so an old list carrying `"autoSync": false`
-    # must not quietly turn it off.
-    STATE["autoSync"] = True
+    STATE["docTitle"] = STATE.get("docTitle") or ""
     if not isinstance(STATE.get("shots"), list):
         STATE["shots"] = []
     _prune_renders()
@@ -832,12 +873,19 @@ def _inside(path, root):
 
 
 def _delete_paths(shot):
-    """What a real delete takes with it: (label, path, safe to delete)."""
+    """What a real delete takes with it: (label, path, safe to delete).
+
+    The folder a delete may reach into is the one open now (`STATE["folder"]`),
+    never one read out of `shots.json`: a copy of a tutorial folder must not
+    delete the pictures of the folder it was copied from, and a hand-edited
+    `origin` must not point the delete at some other directory.
+    """
     shot = shot or {}
-    src = shot.get("src") or ""
-    folder = shot.get("origin") or STATE.get("folder") or ""
+    folder = STATE.get("folder") or ""
+    src = _src_path(shot)
     data = _annot_dir(shot)
-    doc = os.path.join(data, shot["doc"]) if (data and shot.get("doc")) else ""
+    doc_name = _plain_name(shot.get("doc") or "")
+    doc = os.path.join(data, doc_name) if (data and doc_name) else ""
     return [
         ("原图", src, _inside(src, folder)),
         ("标注工程", doc, _inside(doc, data)),
@@ -954,7 +1002,7 @@ def _alive(shot):
     """
     if not isinstance(shot, dict):
         return False
-    for path in (shot.get("src"), _render_path(shot), _doc_path(shot)):
+    for path in (_src_path(shot), _render_path(shot), _doc_path(shot)):
         if path and os.path.isfile(path):
             return True
     return False
@@ -1145,14 +1193,25 @@ def _open_in_editor(plugin, shot, quiet=False):
     # What the editor starts from: the picture the window shows, or the original
     # when the cached one has gone missing (the project, when there is one,
     # decides the canvas anyway — it carries its own base).
-    source = _render_path(shot) if _usable(shot) else (shot.get("src") or "")
+    source = _render_path(shot) if _usable(shot) else _src_path(shot)
     if not source or not os.path.isfile(source):
         if not quiet:
             plugin.ui_notice("成品图和原图都不在了，请重新导入或点「全部刷新」", "warn")
         return False
     stamp = "%d" % int(time.time() * 1000)
     lent = os.path.join(folder, stamp + ".png")
-    if not _copy_file(source, lent):
+    # The editor gets a real PNG. A step imported from a `.jpg` would otherwise
+    # be handed over as a JPEG wearing a `.png` name: the editor and the PDF
+    # writer both pick their parser by extension.
+    data = wsedit.png_bytes_of(source)
+    if data:
+        try:
+            with open(lent, "wb") as f:
+                f.write(data)
+        except Exception as e:
+            _debug("lend the picture failed: %r" % e)
+            data = None
+    if not data and not _copy_file(source, lent):
         if not quiet:
             plugin.ui_notice("没打开编辑器：图片复制不过去（可能正被别的程序占着）", "error")
         return False
@@ -1406,8 +1465,14 @@ def _queue_finish(plugin):
 
 
 def _known_sources():
-    """Where the shots in the list came from, to import each picture once."""
-    return {os.path.normcase(s.get("src") or "")
+    """Which pictures are already steps, to import each one once.
+
+    Recognised by file name: the list keeps no path any more (see
+    `_src_path`), so a second 「导入文件夹」 of the open folder has to compare
+    names — a copy of the folder happens to have the same names, which is
+    exactly what "already a step" means there.
+    """
+    return {os.path.normcase(os.path.basename(s.get("src") or "").replace("/", os.sep))
             for s in STATE.get("shots") or [] if s.get("src")}
 
 
@@ -1477,7 +1542,7 @@ def _import_folder(folder):
         src = os.path.join(folder, name)
         if not os.path.isfile(src) or not name.lower().endswith(IMG_EXTS):
             continue
-        key = os.path.normcase(src)
+        key = os.path.normcase(name)
         if key in known:
             skipped += 1
             continue
@@ -1486,8 +1551,7 @@ def _import_folder(folder):
             "id": _new_id(),
             "doc": "",
             "render": "",
-            "src": src,
-            "origin": folder,
+            "src": name,
             "title": stem,
             "note": "",
             "state": "in",
@@ -1555,7 +1619,7 @@ def _ensure_project(shot):
         return ""
     name = (shot or {}).get("doc") or _doc_name(shot)
     target = os.path.join(folder, name)
-    src = (shot or {}).get("src") or ""
+    src = _src_path(shot)
     png = wsedit.png_bytes_of(src) if src and os.path.isfile(src) else b""
     if os.path.isfile(target):
         base = wsedit.read_base(target)
@@ -1964,24 +2028,25 @@ def _body():
             {"type": "row", "align": "center", "spacing": 8, "children": [
                 {"type": "text", "variant": "caption", "tone": "muted", "text": "文件标题"},
                 {"type": "input", "id": "docTitle", "fill": True, "clearable": True,
-                 "placeholder": "文档标题", "value": STATE.get("docTitle", "截图教程"),
-                 "live": True},
+                 "placeholder": "给这个教程起个名字（导出时用）",
+                 "value": STATE.get("docTitle") or "", "live": True},
             ]},
-            {"type": "row", "align": "center", "spacing": 8, "children": [
-                {"type": "folder", "id": "srcFolder", "fill": True, "label": "",
-                 "placeholder": "选一个装着截图的文件夹",
-                 "value": STATE.get("folderInput") or STATE.get("folder", "")},
-                {"type": "button", "id": "importFolder", "text": "导入文件夹",
-                 "icon": "ph:folder-open", "variant": "primary"},
-            ]},
+            {"type": "folder", "id": "srcFolder", "fill": True, "label": "",
+             "placeholder": "选一个装着截图的文件夹（选完自动导入）",
+             "value": STATE.get("folderInput") or STATE.get("folder", "")},
             {"type": "list", "id": "shotList", "fill": True, "searchable": True,
              "searchPlaceholder": "按标题筛选步骤…",
              "items": _items(), "selected": "shot-%d" % idx if idx >= 0 else "",
-             "emptyText": "还没有步骤：选好文件夹后点「导入文件夹」"},
+             "emptyText": "还没有步骤：选一个装着截图的文件夹，图片会自动变成步骤"},
             {"type": "row", "children": [
                 {"type": "text", "id": "listInfo", "variant": "caption", "tone": "muted",
                  "text": _list_info()},
                 {"type": "spacer"},
+                # Picking the folder imports it now; this is only for the
+                # second time — new pictures dropped into the same folder, or
+                # the same folder picked again.
+                {"type": "button", "id": "reimportFolder", "text": "重新导入",
+                 "icon": "ph:arrows-clockwise", "variant": "subtle"},
                 {"type": "text", "id": "saveInfo", "variant": "caption", "tone": "faint",
                  "text": _save_info(), "align": "right"},
             ]},
@@ -2224,7 +2289,7 @@ def _refresh(plugin, full=False, push_values=True):
     plugin.update_ui(id="main", values={
         "shotTitle": (shot or {}).get("title", ""),
         "shotNote": (shot or {}).get("note", ""),
-        "docTitle": STATE.get("docTitle") or "截图教程",
+        "docTitle": STATE.get("docTitle") or "",
     })
     _boxes_belong_to(shot)
 
@@ -2533,6 +2598,26 @@ def _replace_atomically(out_path, build):
     return out_path
 
 
+def _export_name(title, ext, folder):
+    """A file name for the export: the document title, made safe.
+
+    Never over an earlier export: the user may have opened that .docx and worded
+    it their own way, and a second 「导出」 must not throw that away. Exporting
+    the same title again lands as `标题 (2).docx`, and the footer says which
+    file it went to.
+    """
+    base = "".join("_" if c in '\\/:*?"<>|' else c for c in (title or ""))
+    base = base.strip(" .") or "截图教程"
+    name = base + ext
+    if not folder:
+        return name
+    n = 2
+    while os.path.exists(os.path.join(folder, name)):
+        name = "%s (%d)%s" % (base, n, ext)
+        n += 1
+    return name
+
+
 def _export(plugin, pdf=False):
     """Write the tutorial out as .docx or .pdf — same steps, same colours."""
     shots = _participating()
@@ -2543,9 +2628,15 @@ def _export(plugin, pdf=False):
                              if skipped_out else ""), "warn")
         return
     rows, missing, stale = _export_rows(shots)
-    title = STATE.get("docTitle") or "截图教程"
+    # The document title is what the export is called and what it is titled, so
+    # an empty one is said out loud instead of writing 「截图教程」 behind the
+    # user's back: 「未命名.docx」 is a file nobody can find again.
+    title = (STATE.get("docTitle") or "").strip()
+    if not title:
+        plugin.ui_notice("先在左上角填「文件标题」——导出的文档名和文档标题都用它", "warn")
+        return
     out_dir = STATE.get("folder") or plugin.data_dir
-    name = "截图教程.pdf" if pdf else "截图教程.docx"
+    name = _export_name(title, ".pdf" if pdf else ".docx", out_dir)
     out_path = os.path.join(out_dir or ".", name)
 
     def build(tmp):
@@ -2602,10 +2693,24 @@ def on_ui_event(ev, plugin):
     values = ev.get("values") or {}
 
     if cid == "srcFolder" and values.get("srcFolder") is not None:
-        # Only remembers what was typed/picked. The list moves folders when the
-        # user actually imports, in _switch_to().
+        # Picking the folder *is* the import: the picker hands over a path (or
+        # the user types one and presses Enter), and the pictures become steps
+        # right away — there is no 「导入文件夹」 button any more. An empty box
+        # (the clear button) only forgets the folder; it imports nothing.
         STATE["folderInput"] = values["srcFolder"] or ""
         _save_location()
+        folder = STATE["folderInput"]
+        if folder and os.path.isdir(folder):
+            added, skipped, opened, err = _import_folder(folder)
+            _refresh(plugin, full=True)
+            plugin.ui_notice(_import_notice(added, skipped, opened, err),
+                             "ok" if added else "warn")
+            # A freshly imported folder often already has annotated projects in
+            # it: pull their pictures back in the background, without making the
+            # user wait for the import to finish twice.
+            if added:
+                _refresh_all_async(plugin, quiet=True)
+        return
 
     if ev.get("windowId") == "confirm":
         # The only thing that window can do is answer the question.
@@ -2657,7 +2762,7 @@ def on_ui_event(ev, plugin):
         # Whatever is still sitting in the boxes belongs to the current step;
         # take it before any button moves, removes or exports it.
         _apply_edits(values)
-        if cid == "importFolder":
+        if cid == "reimportFolder":
             folder = values.get("srcFolder") or STATE.get("folderInput") or STATE.get("folder", "")
             added, skipped, opened, err = _import_folder(folder)
             _refresh(plugin, full=True)
