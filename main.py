@@ -79,6 +79,12 @@ LOOK = {}
 LAST_SAVE = {"path": "", "at": 0.0}
 # A `change` for the step that was just left, still in flight.
 LATE = {"until": 0.0, "title": None, "note": None}
+# The folder just auto-imported: recognises the stale change the host's old box
+# writes back when the window tree is rebuilt (see _stale_folder_writeback).
+FOLDER_IMPORTED = {"value": "", "prev": "", "at": 0.0}
+# The rows last given to the host's list. A patch only goes out when they really
+# differ: replacing the list's model resets its currentIndex to the first row.
+ITEMS_CACHE = {"items": None}
 # Which step the three text controls are showing, and what they hold. The host
 # echoes every control's value back with every event; without this, text left
 # over from a step that no longer exists looks exactly like a fresh edit.
@@ -1517,18 +1523,18 @@ def _import_folder(folder):
     take a screenshot.
     """
     if not folder or not os.path.isdir(folder):
-        return 0, 0, 0, "文件夹不存在"
+        return 0, 0, 0, 0, "文件夹不存在"
     opened = _switch_to(folder)
     STATE["folder"] = folder
     STATE["folderInput"] = folder
     if not _cache_dir():
-        return 0, 0, opened, "数据目录不可用"
+        return 0, 0, 0, opened, "数据目录不可用"
     added, skipped = 0, 0
     known = _known_sources()
     try:
         names = [n for n in os.listdir(folder) if n.lower().endswith(IMG_EXTS)]
     except Exception as e:
-        return 0, 0, opened, "读取失败: %s" % e
+        return 0, 0, 0, opened, "读取失败: %s" % e
     # File time, oldest first (a file we cannot stat sorts first, so it is at
     # least not silently dropped).
     def _aged(name):
@@ -1537,6 +1543,30 @@ def _import_folder(folder):
         except OSError:
             return (0.0, name)
     names.sort(key=_aged)
+    # A picture deleted from the folder takes its step with it: re-importing is
+    # also how the list is brought back in line with the folder. A step used to
+    # stay forever because its project or cached render still "kept it alive";
+    # now any step whose original picture is not in the folder any more is
+    # dropped. The `.wsedit` project in `data\` is kept on purpose: put the same
+    # picture back, import again, and the step returns with its annotations.
+    present = {os.path.normcase(n) for n in names}
+    kept, removed_shots = [], []
+    for s in STATE.get("shots") or []:
+        src_name = _plain_name(s.get("src") or "")
+        if src_name and os.path.normcase(src_name) in present:
+            kept.append(s)
+        else:
+            removed_shots.append(s)
+    removed = len(removed_shots)
+    if removed:
+        STATE["shots"] = kept
+        _debug("removed %d step(s) whose picture is gone: %s" % (
+            removed, "、".join((s.get("title") or s.get("src") or "?") for s in removed_shots)))
+        _regroup()
+        idx = int(STATE.get("selected") or 0)
+        if idx >= len(kept):
+            STATE["selected"] = max(0, len(kept) - 1)
+        _prune_renders()
     fresh = []
     for name in names:
         src = os.path.join(folder, name)
@@ -1601,7 +1631,9 @@ def _import_folder(folder):
         STATE["folder"] = folder
         STATE["folderInput"] = folder
         _save()
-    return added, skipped, opened, ""
+    elif removed:
+        _save()
+    return added, skipped, removed, opened, ""
 
 
 def _ensure_project(shot):
@@ -1777,7 +1809,7 @@ def _grab_clipboard_picture(plugin):
     if not _copy_file(src, target):
         say("复制截图到教程文件夹失败")
         return
-    added, skipped, opened, err = _import_folder(folder)
+    added, skipped, _removed, opened, err = _import_folder(folder)
     if not added:
         say("加入失败：%s" % (err or "没有新图片"))
         return
@@ -2245,6 +2277,10 @@ def _open_window(plugin):
             plugin.notify_user("窗口没打开：%s" % (problem or "界面规格被拒绝"))
             return
         _boxes_belong_to(_current()[0])
+        # The rows just went out inside _body(): record them as what the host's
+        # list holds, or the first select after opening would think the list
+        # changed and patch it (resetting the host's currentIndex to row 0).
+        ITEMS_CACHE["items"] = _items()
     except Exception as e:
         _debug("open_ui exception: %r" % e)
         plugin.notify_user("打开窗口失败: %s" % e)
@@ -2272,14 +2308,25 @@ def _refresh(plugin, full=False, push_values=True):
     half-typed text.
     """
     shot, idx = _current()
+    items = _items()
+    selected = "shot-%d" % idx if idx >= 0 else ""
     if full:
         plugin.update_ui(id="main", body=_body(), footer=_footer())
+        ITEMS_CACHE["items"] = items
     else:
         patch = {
-            "shotList": {"items": _items(), "selected": "shot-%d" % idx if idx >= 0 else ""},
             "listInfo": {"text": _list_info()},
             "saveInfo": {"text": _save_info()},
         }
+        if items != ITEMS_CACHE.get("items"):
+            # Rows changed (import / delete / move / retire): only then is the
+            # list patched. A plain step switch leaves the rows as they were —
+            # the highlight follows controller.values["shotList"], which the
+            # host's list click already updated, so its model is left alone.
+            # Patching it anyway made the host replace the model and reset its
+            # currentIndex to the first row.
+            patch["shotList"] = {"items": items, "selected": selected}
+            ITEMS_CACHE["items"] = items
         if _usable(shot):
             patch["preview"] = {"source": _render_path(shot)}
         plugin.ui_patch(patch, id="main")
@@ -2383,8 +2430,9 @@ def _decode_with_pillow(src):
     return width, height, width * 4, pixels
 
 
-def _import_notice(added, skipped, opened, err):
-    """What the footer says after an import: how many, and how many repeats."""
+def _import_notice(added, skipped, opened, err, removed=0):
+    """What the footer says after an import: how many, how many repeats, and how
+    many steps were dropped because their picture is no longer in the folder."""
     if added:
         text = "已导入 %d 张" % added
         if opened:
@@ -2407,6 +2455,8 @@ def _import_notice(added, skipped, opened, err):
             return err
         return ("这个文件夹现在是当前教程（还没有图片）：把截图放进 %s，"
                 "再点一次「导入文件夹」，新图会按时间顺序接在末尾" % (os.path.basename(STATE.get("folder") or "") or "它"))
+    if removed:
+        text += "；清掉了 %d 个图片已被删除的步骤" % removed
     stale = sum(1 for s in STATE.get("shots") or [] if s.get("renderStale"))
     if stale:
         text += ("；%d 步只显示了底图——在那个文件夹里它们本来就有标注，"
@@ -2684,6 +2734,35 @@ def _export(plugin, pdf=False):
         _debug("open_item failed: %r" % e)
 
 
+def _stale_folder_writeback(plugin, folder):
+    """Is this `srcFolder` change the old box writing back its previous text?
+
+    Picking a folder (or typing one and pressing Enter) makes the plugin rebuild
+    the window: the list has to reload and the box has to show the folder just
+    picked. While the old tree is torn down, its folder box emits `editingFinished`
+    with the text it was showing *before* — the host sends that as a normal
+    `change`, tens of milliseconds after the real one, carrying the previous
+    folder. Taken as a pick it imports that folder again and puts the window
+    right back where it started.
+
+    It is recognisable: it arrives inside a short window after the import, its
+    value is exactly the folder that was open before, and the state is still on
+    the folder just imported. When it is that, put the controller's value back
+    to the folder that was imported (so the new box shows it too) and import
+    nothing. A real second pick cannot happen that fast — the folder dialog has
+    to be opened again.
+    """
+    last = FOLDER_IMPORTED
+    if (last["at"] and time.monotonic() - last["at"] < 2.0
+            and folder == last["prev"] and folder != last["value"]
+            and (STATE.get("folderInput") or "") == last["value"]):
+        _debug("srcFolder: ignoring stale write-back %r, keeping %r"
+               % (folder, last["value"]))
+        plugin.update_ui(id="main", values={"srcFolder": last["value"]})
+        return True
+    return False
+
+
 def on_ui_event(ev, plugin):
     global PLUGIN
     PLUGIN = plugin
@@ -2697,14 +2776,19 @@ def on_ui_event(ev, plugin):
         # the user types one and presses Enter), and the pictures become steps
         # right away — there is no 「导入文件夹」 button any more. An empty box
         # (the clear button) only forgets the folder; it imports nothing.
-        STATE["folderInput"] = values["srcFolder"] or ""
+        folder = values["srcFolder"] or ""
+        if _stale_folder_writeback(plugin, folder):
+            return
+        prev = STATE.get("folderInput") or ""
+        _debug("srcFolder change: %r (was %r)" % (folder, prev))
+        STATE["folderInput"] = folder
         _save_location()
-        folder = STATE["folderInput"]
         if folder and os.path.isdir(folder):
-            added, skipped, opened, err = _import_folder(folder)
+            added, skipped, removed, opened, err = _import_folder(folder)
+            FOLDER_IMPORTED.update(value=folder, prev=prev, at=time.monotonic())
             _refresh(plugin, full=True)
-            plugin.ui_notice(_import_notice(added, skipped, opened, err),
-                             "ok" if added else "warn")
+            plugin.ui_notice(_import_notice(added, skipped, opened, err, removed),
+                             "ok" if (added or removed) else "warn")
             # A freshly imported folder often already has annotated projects in
             # it: pull their pictures back in the background, without making the
             # user wait for the import to finish twice.
@@ -2755,7 +2839,13 @@ def on_ui_event(ev, plugin):
         #    it must not land on the step the user just opened.
         LATE.update(until=time.time() + 0.6,
                     title=before.get("title"), note=before.get("note"))
-        _refresh(plugin)
+        # A whole-window rebuild, not _refresh(plugin): ANY ui_patch bumps the
+        # host's patchSeq, which re-evaluates PluginUiList.allItems into a fresh
+        # JS array, reassigns the ListView model and resets its currentIndex to
+        # row 0 — even a patch that only touches preview or listInfo. A rebuilt
+        # tree's list syncs its selection from controller.values["shotList"] in
+        # Component.onCompleted, so it opens on the step just clicked.
+        _refresh(plugin, full=True)
         return
 
     if typ == "click":
@@ -2764,10 +2854,10 @@ def on_ui_event(ev, plugin):
         _apply_edits(values)
         if cid == "reimportFolder":
             folder = values.get("srcFolder") or STATE.get("folderInput") or STATE.get("folder", "")
-            added, skipped, opened, err = _import_folder(folder)
+            added, skipped, removed, opened, err = _import_folder(folder)
             _refresh(plugin, full=True)
-            plugin.ui_notice(_import_notice(added, skipped, opened, err),
-                             "ok" if added else "warn")
+            plugin.ui_notice(_import_notice(added, skipped, opened, err, removed),
+                             "ok" if (added or removed) else "warn")
             # A freshly imported folder often already has annotated projects in
             # it: pull their pictures back in the background, without making the
             # user wait for the import to finish twice.
@@ -2889,10 +2979,11 @@ def on_ui_event(ev, plugin):
             LATE["until"] = 0.0
         _apply_edits(values, shot)
         _save()
-        if cid in ("shotTitle", "shotNote"):
-            # Both feed the row (title, and the note on its second line), so the
-            # list has to follow while the user types — not only after a switch.
-            plugin.ui_patch({"shotList": {"items": _items()}}, id="main")
+        # 打字期间不再 patch shotList：宿主每换一次 items（JS 数组换了引用）
+        # 就把 ListView 的 model 重设一遍，currentIndex 被归零；它的
+        # syncCurrentIndex 跑在那之前，而 controller.values 没变也不会再触发
+        # onSelectedIdChanged，所以哪怕补了 selected 也不会纠回来。列表的标题和
+        # 说明副标题改为在切步骤 / 点按钮 / 重开窗口时随 _refresh 一起更新。
 
 
 winshun.serve(
